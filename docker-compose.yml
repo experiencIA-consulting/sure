@@ -1,0 +1,134 @@
+# ===========================================================================
+# Docker Compose stack for deploying this repository with Dokploy
+# ===========================================================================
+#
+# This is the file Dokploy runs by default ("Compose Path": ./docker-compose.yml).
+# It builds the image from the Dockerfile in this repository, so whatever is
+# merged into this fork is what gets deployed, and runs it next to its own
+# PostgreSQL and Redis instances.
+#
+# Required variables (Dokploy > your Compose service > Environment, or a .env
+# file next to this compose file):
+#
+#   SECRET_KEY_BASE     openssl rand -hex 64
+#                       Upgrading an existing install? Keep the value it already
+#                       runs with, or data encrypted with keys derived from it
+#                       becomes unreadable.
+#   POSTGRES_PASSWORD   any strong password; used to create the database
+#   APP_DOMAIN          host only, e.g. wallet.example.com
+#   ALLOWED_HOSTS       e.g. wallet.example.com (comma-separated)
+#   ALLOWED_ORIGINS     e.g. https://wallet.example.com
+#
+# Every variable in Dokploy's .env is loaded into web and worker through
+# `env_file`, so SMTP, OpenAI and the rest of the optional settings reach the
+# app without being listed again here. `environment` wins over `env_file`.
+#
+# Reverse proxy note: Dokploy's Traefik terminates TLS and forwards plain HTTP
+# to the container. RAILS_ASSUME_SSL=true tells Rails the request arrived over
+# HTTPS; RAILS_FORCE_SSL=false avoids a redirect loop.
+#
+# ===========================================================================
+
+x-db-image: &db_image postgres:18
+
+x-db-env: &db_env
+  POSTGRES_USER: ${POSTGRES_USER:-sure_user}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in Dokploy's Environment tab}
+  POSTGRES_DB: ${POSTGRES_DB:-sure_production}
+
+x-rails-env: &rails_env
+  <<: *db_env
+  SELF_HOSTED: "true"
+  RAILS_ENV: production
+  BINDING: "0.0.0.0"
+  PORT: "3000"
+  RAILS_FORCE_SSL: "false"
+  RAILS_ASSUME_SSL: "true"
+  DB_HOST: db
+  DB_PORT: "5432"
+  REDIS_URL: redis://redis:6379/1
+  APP_DOMAIN: ${APP_DOMAIN:-}
+  ALLOWED_HOSTS: ${ALLOWED_HOSTS:-}
+  ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+  RAILS_MAX_THREADS: ${RAILS_MAX_THREADS:-3}
+  WEB_CONCURRENCY: ${WEB_CONCURRENCY:-1}
+  SIDEKIQ_CRON_GRACE_PERIOD_SECONDS: ${SIDEKIQ_CRON_GRACE_PERIOD_SECONDS:-}
+
+x-app-build: &app_build
+  context: .
+  dockerfile: Dockerfile
+
+services:
+  web:
+    build: *app_build
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      <<: *rails_env
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE:?Set SECRET_KEY_BASE in Dokploy's Environment tab (openssl rand -hex 64)}
+    volumes:
+      - app-storage:/rails/storage
+    expose:
+      - "3000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD-SHELL", "curl -fsS http://127.0.0.1:3000/up >/dev/null || exit 1" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+  worker:
+    build: *app_build
+    command: bundle exec sidekiq
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      <<: *rails_env
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE:?Set SECRET_KEY_BASE in Dokploy's Environment tab (openssl rand -hex 64)}
+    volumes:
+      - app-storage:/rails/storage
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+
+  db:
+    image: *db_image
+    restart: unless-stopped
+    environment:
+      <<: *db_env
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: [ "redis-server", "--appendonly", "yes" ]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  app-storage:
+  postgres-data:
+  redis-data:
